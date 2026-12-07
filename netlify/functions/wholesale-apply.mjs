@@ -53,7 +53,17 @@
 
 import { isValidRegion, isValidPostal, POSTAL } from '../../data/regions.mjs';
 
-export const config = { path: '/api/wholesale-apply' };
+/* Netlify enforces this at its edge, so a flood never reaches this function:
+   no Shopify customer, no company, no file on the CDN, no email. Code-based
+   rules work on every plan (2 per project on the free tier — this function and
+   contact.mjs are exactly those two).
+   Three a minute is generous for a form a shop fills in once, and leaves room
+   for somebody who mistypes their ZIP and resubmits. Netlify can take up to
+   ten seconds to start blocking, so this stops a flood, not the first few. */
+export const config = {
+  path: '/api/wholesale-apply',
+  rateLimit: { windowLimit: 3, windowSize: 60, aggregateBy: ['ip', 'domain'] },
+};
 
 /* Shopify versions its API quarterly and supports each release for about a
    year. 2025-10 was the pin here until 2026-10-06, by which point it was twelve
@@ -67,14 +77,44 @@ export const config = { path: '/api/wholesale-apply' };
 const API_VERSION = process.env.SHOPIFY_API_VERSION || '2026-10';
 
 const MAX_BYTES = 10 * 1024 * 1024;          /* 10MB — a photo of a permit */
-const PERMIT_TYPES = {
-  'application/pdf': 'pdf',
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-  'image/heic': 'heic',
-  'image/heif': 'heif',
-  'image/webp': 'webp',
-};
+/* The six types we accept, identified by what the FILE SAYS IT IS in its own
+   first bytes — not by the Content-Type the browser attached to the upload.
+   That header is supplied by whoever is posting: curl will cheerfully label a
+   shell script `image/jpeg`, and believing it put arbitrary bytes on a public
+   Shopify CDN URL under a .jpg name. Shopify stores permits as FILE and never
+   decodes them, so nothing downstream would have noticed.
+
+   Sniffing is safe for real applicants because the only time the client
+   relabels a file is when it has genuinely re-encoded it to JPEG — see
+   shrinkPermit() in src/js/wholesale.js, which returns the original file
+   untouched on every path where the re-encode did not happen. A PDF, or a HEIC
+   in a browser that cannot decode it, arrives exactly as the camera wrote it.
+
+   Twelve bytes is enough for all six: the longest check is WebP, which needs
+   "RIFF" at 0 and "WEBP" at 8. */
+const SNIFF_BYTES = 16;
+
+/* ISO base media brands that mean HEIC or HEIF. An iPhone writes `heic`;
+   `mif1`/`msf1` are the generic HEIF brands Apple also emits. `avif` is a
+   different format and is deliberately absent — it is not in our list. */
+const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs']);
+const HEIF_BRANDS = new Set(['mif1', 'msf1']);
+
+function sniffPermit(bytes) {
+  const ascii = (from, to) => String.fromCharCode(...bytes.slice(from, to));
+  const starts = (...sig) => sig.every((b, i) => bytes[i] === b);
+
+  if (ascii(0, 4) === '%PDF') return { ext: 'pdf', mime: 'application/pdf' };
+  if (starts(0xff, 0xd8, 0xff)) return { ext: 'jpg', mime: 'image/jpeg' };
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return { ext: 'png', mime: 'image/png' };
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return { ext: 'webp', mime: 'image/webp' };
+  if (ascii(4, 8) === 'ftyp') {
+    const brand = ascii(8, 12);
+    if (HEIC_BRANDS.has(brand)) return { ext: 'heic', mime: 'image/heic' };
+    if (HEIF_BRANDS.has(brand)) return { ext: 'heif', mime: 'image/heif' };
+  }
+  return null;
+}
 
 /* Fields the applicant must give us. Anything not in here is ignored entirely,
    so a crafted POST cannot smuggle extra properties onto the customer: these
@@ -454,10 +494,17 @@ export default async (request) => {
   if (permit.size > MAX_BYTES) {
     return json(400, { error: 'That file is over 10MB. A photo or a PDF scan is plenty.', fields: ['permit'] });
   }
-  const ext = PERMIT_TYPES[permit.type];
-  if (!ext) {
+  /* Read the first bytes and let the file identify itself. */
+  let sniffed = null;
+  try {
+    sniffed = sniffPermit(new Uint8Array(await permit.slice(0, SNIFF_BYTES).arrayBuffer()));
+  } catch {
+    return json(400, { error: 'That file could not be read. Please try attaching it again.', fields: ['permit'] });
+  }
+  if (!sniffed) {
     return json(400, { error: 'Please send the permit as a PDF or a photo.', fields: ['permit'] });
   }
+  const ext = sniffed.ext;
 
   const tag = process.env.REVIEW_ONLY === '1' ? 'wholesale-pending' : 'wholesale';
 
@@ -521,7 +568,8 @@ export default async (request) => {
       }`, {
       input: [{
         filename,
-        mimeType: permit.type,
+        /* The sniffed type, not the posted header — see sniffPermit(). */
+        mimeType: sniffed.mime,
         resource: 'FILE',
         httpMethod: 'POST',
         fileSize: String(permit.size),

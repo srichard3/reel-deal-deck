@@ -15,7 +15,13 @@
  * ZERO DEPENDENCIES, like the rest of the repo.
  */
 
-export const config = { path: '/api/contact' };
+/* Enforced at Netlify's edge, so a flood never reaches this function and never
+   spends a Resend send. Three a minute is far more than a person writing in
+   needs, and the honeypot below only ever caught the laziest bots. */
+export const config = {
+  path: '/api/contact',
+  rateLimit: { windowLimit: 3, windowSize: 60, aggregateBy: ['ip', 'domain'] },
+};
 
 const MAX = { name: 120, email: 200, topic: 40, message: 4000 };
 const TOPICS = ['general', 'wholesale', 'press', 'correction', 'suggestion', 'other'];

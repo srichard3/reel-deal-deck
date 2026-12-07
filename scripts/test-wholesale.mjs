@@ -18,8 +18,31 @@ const good = {
   email: 'sam@example.com', phone: '208-555-0101', address1: '12 Main St',
   city: 'Eagle', region: 'ID', postal: '83616', country: 'US',
 };
-const pdf = (bytes = 1024, type = 'application/pdf') =>
-  new File([new Uint8Array(bytes)], 'permit.pdf', { type });
+/* REAL LEADING BYTES. The function identifies a permit by its own first bytes
+   rather than the Content-Type the browser attached, so a test file of zeros
+   labelled application/pdf is no longer a PDF to it — and a helper that
+   produced one would have tested the rejection path everywhere while looking
+   like it tested the happy one. */
+const SIG = {
+  pdf:  [0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34],                  /* %PDF-1.4 */
+  jpg:  [0xff, 0xd8, 0xff, 0xe0],
+  png:  [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+  webp: [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50],      /* RIFF....WEBP */
+  heic: [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63],   /* ....ftypheic */
+  heif: [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x69, 0x66, 0x31],   /* ....ftypmif1 */
+  zip:  [0x50, 0x4b, 0x03, 0x04],
+  html: [0x3c, 0x21, 0x44, 0x4f, 0x43, 0x54, 0x59, 0x50, 0x45],            /* <!DOCTYPE */
+};
+
+/* `kind` decides the BYTES, `type` decides the LABEL. Passing two that disagree
+   is how a spoofed upload is written. */
+function permitFile(kind = 'pdf', { size = 1024, type = 'application/pdf', name = 'permit.pdf' } = {}) {
+  const head = SIG[kind] || [];
+  const buf = new Uint8Array(Math.max(size, head.length));
+  buf.set(head, 0);
+  return new File([buf], name, { type });
+}
+const pdf = (bytes = 1024, type = 'application/pdf') => permitFile('pdf', { size: bytes, type });
 
 function body(fields = {}, permit = pdf()) {
   const fd = new FormData();
@@ -47,7 +70,15 @@ const cases = [
   ['a phone with no area code', () => fn(post(body({ phone: '555-0101' }))), 400],
   ['no permit attached', () => fn(post(body({}, null))), 400],
   ['permit over 10MB', () => fn(post(body({}, pdf(11 * 1024 * 1024)))), 400],
-  ['permit of a disallowed type', () => fn(post(body({}, pdf(1024, 'application/zip')))), 400],
+  /* THE SPOOF. Each of these is labelled as something we accept and is not it.
+     Before the bytes were checked, all four were uploaded to a public Shopify
+     CDN URL under a .jpg or .pdf name. */
+  ['a ZIP labelled as a photo', () => fn(post(body({}, permitFile('zip', { type: 'image/jpeg' })))), 400],
+  ['an HTML page labelled as a photo', () => fn(post(body({}, permitFile('html', { type: 'image/jpeg' })))), 400],
+  ['empty bytes labelled as a PDF', () => fn(post(body({}, permitFile('none', { type: 'application/pdf' })))), 400],
+  ['a file too short to identify', () => fn(post(body({}, new File([new Uint8Array([0x25, 0x50])], 'p.pdf', { type: 'application/pdf' }))))  , 400],
+  /* An AVIF really does start with ftyp, and really is not on our list. */
+  ['an ftyp box with a brand we do not accept', () => fn(post(body({}, new File([new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0, 0, 0, 0])], 'p.heic', { type: 'image/heic' })))), 400],
 ];
 
 let fail = 0;
@@ -136,7 +167,7 @@ for (const [name, run, want] of cases) {
   };
   const origError = console.error;
   console.error = () => {};
-  await fn(post(body({}, new File([new Uint8Array(64)], 'permit.heic', { type: 'image/heic' }))));
+  await fn(post(body({}, permitFile('heic', { size: 64, type: 'image/heic', name: 'permit.heic' }))));
   globalThis.fetch = origFetch;
   console.error = origError;
 
@@ -149,6 +180,48 @@ for (const [name, run, want] of cases) {
   const noCustPhone = custCall !== '' && !/"phone":"[^"]*","tags"/.test(custCall);
   if (!noCustPhone) fail++;
   console.log(`${noCustPhone ? '  ok  ' : ' FAIL '} no customer-level phone (Shopify requires it unique)`);
+}
+
+/* THE LABEL IS NOT CONSULTED AT ALL — not even to agree with the bytes. A real
+   PNG posted as application/pdf is a permit, because it is one; the label is
+   wrong and nothing downstream depends on it. This matters the other way round
+   too: Shopify is told the type we SNIFFED, so a file is never registered as
+   something it is not. */
+{
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const b = String(init?.body || '');
+    sent.push(b);
+    const ok = (o) => new Response(JSON.stringify({ data: o }), {
+      status: 200, headers: { 'content-type': 'application/json' } });
+    if (!b.includes('{')) return new Response('', { status: 200 });
+    if (b.includes('byEmail')) return ok({ customers: { nodes: [] } });
+    if (b.includes('stagedUploadsCreate')) return ok({ stagedUploadsCreate: {
+      stagedTargets: [{ url: 'https://example.invalid/upload', resourceUrl: 'x', parameters: [] }],
+      userErrors: [] } });
+    if (b.includes('fileCreate')) return ok({ fileCreate: {
+      files: [{ id: 'gid://shopify/GenericFile/1' }], userErrors: [] } });
+    if (b.includes('customerCreate')) return ok({ customerCreate: {
+      customer: { id: 'gid://shopify/Customer/1' }, userErrors: [] } });
+    throw new Error('blocked in test');
+  };
+  const origError = console.error;
+  console.error = () => {};
+  const r = await fn(post(body({}, permitFile('png', { type: 'application/pdf', name: 'permit.pdf' }))));
+  globalThis.fetch = origFetch;
+  console.error = origError;
+
+  const staged = sent.find((b) => b.includes('stagedUploadsCreate')) || '';
+  const accepted = r.status !== 400;
+  const sniffedMime = staged.includes('"mimeType":"image/png"');
+  const sniffedExt = /"filename":"[^"]*\.png"/.test(staged);
+  if (!accepted) fail++;
+  if (!sniffedMime) fail++;
+  if (!sniffedExt) fail++;
+  console.log(`${accepted ? '  ok  ' : ' FAIL '} a real PNG mislabelled application/pdf is accepted on its bytes`);
+  console.log(`${sniffedMime ? '  ok  ' : ' FAIL '} Shopify is told image/png, not the posted label`);
+  console.log(`${sniffedExt ? '  ok  ' : ' FAIL '} and it is stored as .png, not .pdf`);
 }
 
 /* An email that has ALREADY APPLIED is a sign-in, not a signup — and it is
